@@ -1,29 +1,53 @@
 "use client";
 
-import { useEffect, useState, useRef } from 'react';
-import { useRouter } from 'next/navigation';
+import { useEffect, useState, Suspense } from 'react';
+import { useSearchParams, useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { supabase } from '@/lib/supabase';
-import SidebarMenu from '@/components/SidebarMenu'; // ← これを追加！
 
-export default function Home() {
-  const [reviews, setReviews] = useState<any[]>([]);
-  const [trends, setTrends] = useState<any[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
-  const [openGenre, setOpenGenre] = useState<string | null>(null);
-  
-  const [isMenuOpen, setIsMenuOpen] = useState(false);
-  
-  const [avatarUrl, setAvatarUrl] = useState<string | null>(null);
+interface RelatedArtist {
+  id: string;
+  name: string;
+  reason: string;
+  isFeat: boolean;
+}
 
+function ArtistContent() {
+  const searchParams = useSearchParams();
+  const id = searchParams.get('id');
   const router = useRouter();
+  const [artist, setArtist] = useState<any>(null);
+  const [albums, setAlbums] = useState<any[]>([]);
+  const [myRankings, setMyRankings] = useState<any[]>([]);
+  const [isLoading, setIsLoading] = useState(true);
+  const [errorMsg, setErrorMsg] = useState("");
   
-  const carouselRef = useRef<HTMLDivElement | null>(null);
-  const trendRef = useRef<HTMLDivElement | null>(null);
+  const [showAllRankings, setShowAllRankings] = useState(false);
+  const [artistEditorial, setArtistEditorial] = useState<any>(null);
+  const [relatedArtists, setRelatedArtists] = useState<RelatedArtist[]>([]);
+
+  const calculateScore = (ratings: any, tracks: any[]) => {
+    if (!ratings || !tracks || tracks.length === 0) return "0.0";
+    const rankMap: { [key: string]: number } = { "S": 5, "A": 4, "B": 3, "C": 2, "D": 1 };
+    let totalPoints = 0, validTrackCount = 0;
+    Object.values(ratings).forEach((rank: any) => {
+      if (rank !== "-" && rankMap[rank]) {
+        totalPoints += rankMap[rank];
+        validTrackCount++;
+      }
+    });
+    if (validTrackCount === 0) return "0.0";
+    return ((totalPoints / (validTrackCount * 5)) * 10).toFixed(1);
+  };
 
   useEffect(() => {
-    const fetchPersonalizedReleases = async () => {
+    const fetchArtistData = async () => {
+      if (!id) return;
       setIsLoading(true);
+      setErrorMsg("");
+      setShowAllRankings(false);
+      setArtistEditorial(null);
+      setRelatedArtists([]);
 
       const { data: { user } } = await supabase.auth.getUser();
       if (!user) {
@@ -32,274 +56,422 @@ export default function Home() {
       }
 
       try {
-        const { data: profileData } = await supabase
-          .from('profiles')
-          .select('avatar_url')
-          .eq('id', user.id)
-          .single();
+        const res = await fetch(`https://itunes.apple.com/lookup?id=${id}&entity=album&limit=200&lang=en_us`);
+        
+        if (!res.ok) throw new Error('iTunes Network Error');
+        const data = await res.json();
 
-        if (profileData && profileData.avatar_url) {
-          setAvatarUrl(profileData.avatar_url);
+        let mainArtistName = "Unknown Artist";
+        let mainGenre = "Hip Hop";
+
+        if (!data.results || data.results.length === 0) {
+          setArtist({ name: mainArtistName, images: [] });
+          setAlbums([]);
+        } else {
+          const artistInfo = data.results[0];
+          mainArtistName = artistInfo.artistName || "Unknown Artist";
+          mainGenre = artistInfo.primaryGenreName || "Hip Hop";
+          const seenCollectionIds = new Set();
+          
+          const albumList = data.results.slice(1)
+            .filter((item: any) => {
+              const lowerName = item.collectionName?.toLowerCase() || "";
+              
+              const isExplicitlyClean = item.collectionExplicitness === 'cleaned';
+              const isCleanTitle = lowerName.includes('clean');
+              const isDuplicate = seenCollectionIds.has(item.collectionId);
+              const isSingle = lowerName.endsWith('- single') || lowerName.endsWith(' - single');
+
+              if (!isExplicitlyClean && !isCleanTitle && !isDuplicate && !isSingle) {
+                seenCollectionIds.add(item.collectionId);
+                return true;
+              }
+              return false;
+            })
+            .map((item: any) => ({
+              id: String(item.collectionId),
+              name: item.collectionName,
+              images: [{ url: item.artworkUrl100?.replace('100x100bb', '600x600bb') || "" }],
+              release_date: item.releaseDate,
+            }))
+            .sort((a: any, b: any) => 
+              new Date(b.release_date).getTime() - new Date(a.release_date).getTime()
+            );
+
+          setArtist({
+            name: mainArtistName,
+            images: [{ url: albumList[0]?.images[0]?.url || "" }] 
+          });
+          setAlbums(albumList);
         }
 
-        const { data: reviews, error } = await supabase
+        const { data: revData } = await supabase
           .from('reviews')
-          .select('*') 
+          .select('*')
+          .eq('artist_id', id)
           .eq('user_id', user.id);
 
-        const formatAlbumData = (results: any[]) => {
-          return results.map(item => ({
-            id: item.collectionId,
-            name: item.collectionName,
-            artist: item.artistName,
-            image: item.artworkUrl100 ? item.artworkUrl100.replace('100x100bb', '600x600bb') : ''
-          }));
-        };
+        const sorted = (revData || []).sort((a: any, b: any) => b.score - a.score);
+        setMyRankings(sorted);
 
-        if (error || !reviews || reviews.length === 0) {
-          const fallbackRes = await fetch(`https://itunes.apple.com/search?term=Hip+Hop&entity=album&limit=10&country=JP&lang=en_us`);
-          const fallbackData = await fallbackRes.json();
-          setTrends(formatAlbumData(fallbackData.results || []));
-          setReviews([]);
-          setIsLoading(false);
-          return;
+        const { data: edData } = await supabase
+          .from('artist_editorials')
+          .select('*')
+          .eq('artist_id', id)
+          .single();
+
+        if (edData) {
+          setArtistEditorial(edData);
         }
 
-        setReviews(reviews);
+        // ★追加：関連アーティストの自動取得（1. 客演優先 -> 2. 同ジャンル補完）
+        const fetchRelated = async () => {
+          try {
+            const relatedList: RelatedArtist[] = [];
+            const addedIds = new Set<string>([String(id)]);
+            const addedNames = new Set<string>([mainArtistName.toLowerCase()]);
 
-        const reviewedTitles = reviews.map(r => r.title.toLowerCase());
-        const highRatedReviews = reviews.filter(r => r.score >= 4.0);
-        const targetReviews = highRatedReviews.length > 0 ? highRatedReviews : reviews;
-        const favoriteArtists = Array.from(new Set(targetReviews.map(r => r.artist)));
-        const shuffledArtists = favoriteArtists.sort(() => 0.5 - Math.random()).slice(0, 4);
+            // 1. 楽曲一覧から客演（feat.）アーティストをカウント
+            const songsRes = await fetch(`https://itunes.apple.com/lookup?id=${id}&entity=song&limit=150&lang=en_us`);
+            if (songsRes.ok) {
+              const songsData = await songsRes.json();
+              const tracks = (songsData.results || []).slice(1);
+              const featCounts: { [name: string]: number } = {};
 
-        const promises = shuffledArtists.map(artist => 
-          fetch(`https://itunes.apple.com/search?term=${encodeURIComponent(artist)}&entity=album&limit=10&country=JP&lang=en_us`)
-            .then(res => res.json())
-        );
+              tracks.forEach((t: any) => {
+                const trackName = t.trackName || "";
+                const featMatch = trackName.match(/[\(\[](?:feat\.?|ft\.?)\s+([^\)\]]+)[\)\]]/i);
+                if (featMatch && featMatch[1]) {
+                  const names = featMatch[1].split(/\s*(?:,|&|\band\b)\s*/i);
+                  names.forEach((rawName: string) => {
+                    const clean = rawName.trim();
+                    if (clean && clean.toLowerCase() !== mainArtistName.toLowerCase()) {
+                      featCounts[clean] = (featCounts[clean] || 0) + 1;
+                    }
+                  });
+                }
+              });
 
-        const results = await Promise.all(promises);
+              // 共演回数が多い順に最大6名をピックアップしてArtist IDを取得
+              const topFeats = Object.entries(featCounts)
+                .sort((a, b) => b[1] - a[1])
+                .slice(0, 6);
 
-        let recommendedAlbums: any[] = [];
-        results.forEach(data => {
-          if (data.results) {
-            const formatted = formatAlbumData(data.results);
-            const filtered = formatted.filter(album => {
-              const titleLower = album.name.toLowerCase();
-              const isAlreadyReviewed = reviewedTitles.includes(titleLower);
-              const isSingle = titleLower.endsWith('- single') || titleLower.endsWith(' - single');
-              return !isAlreadyReviewed && !isSingle;
-            });
-            recommendedAlbums.push(...filtered);
+              const featLookups = await Promise.all(
+                topFeats.map(async ([featName, count]) => {
+                  try {
+                    const r = await fetch(`https://itunes.apple.com/search?term=${encodeURIComponent(featName)}&entity=musicArtist&limit=1&lang=en_us`);
+                    const d = await r.json();
+                    const found = d.results?.[0];
+                    if (found && found.artistId) {
+                      return {
+                        id: String(found.artistId),
+                        name: found.artistName,
+                        reason: `FEAT. ×${count}`,
+                        isFeat: true,
+                      };
+                    }
+                  } catch {
+                    return null;
+                  }
+                  return null;
+                })
+              );
+
+              featLookups.forEach((item) => {
+                if (item && !addedIds.has(item.id) && !addedNames.has(item.name.toLowerCase())) {
+                  addedIds.add(item.id);
+                  addedNames.add(item.name.toLowerCase());
+                  relatedList.push(item);
+                }
+              });
+            }
+
+            // 2. 10人に満たない分を同ジャンルのアーティストで補完
+            if (relatedList.length < 10) {
+              const genreRes = await fetch(`https://itunes.apple.com/search?term=${encodeURIComponent(mainGenre)}&entity=album&limit=40&lang=en_us`);
+              if (genreRes.ok) {
+                const genreData = await genreRes.json();
+                const items = genreData.results || [];
+                for (const item of items) {
+                  if (relatedList.length >= 10) break;
+                  const aId = String(item.artistId || "");
+                  const aName = item.artistName || "";
+                  if (aId && aName && !addedIds.has(aId) && !addedNames.has(aName.toLowerCase()) && aName !== "Various Artists") {
+                    addedIds.add(aId);
+                    addedNames.add(aName.toLowerCase());
+                    relatedList.push({
+                      id: aId,
+                      name: aName,
+                      reason: mainGenre.toUpperCase(),
+                      isFeat: false,
+                    });
+                  }
+                }
+              }
+            }
+
+            setRelatedArtists(relatedList.slice(0, 10));
+          } catch (err) {
+            console.error("Related artists fetch failed:", err);
           }
-        });
+        };
 
-        const uniqueRecommendations = Array.from(new Map(recommendedAlbums.map(album => [album.id, album])).values());
-        const finalReleases = uniqueRecommendations.sort(() => 0.5 - Math.random()).slice(0, 10);
-
-        setTrends(finalReleases);
-
-        } catch (error) {
-        console.error("Personalized fetch failed:", error);
-      } finally {
-        setIsLoading(false);
+        fetchRelated();
+        
+      } catch (e) {
+        setErrorMsg("Network Error. Please try again.");
       }
+      setIsLoading(false);
     };
+    fetchArtistData();
+  }, [id, router]);
 
-    fetchPersonalizedReleases();
-  }, [router]);
+  if (isLoading) return <div className="min-h-screen bg-[#121212] flex items-center justify-center text-orange-500 font-black tracking-widest animate-pulse">DIGGING...</div>;
 
-  const scroll = (ref: React.RefObject<HTMLDivElement | null>, direction: 'left' | 'right') => {
-    if (ref.current) {
-      ref.current.scrollBy({ left: direction === 'left' ? -200 : 200, behavior: 'smooth' });
-    }
-  };
+  if (errorMsg) return (
+    <div className="min-h-screen bg-[#121212] flex flex-col items-center justify-center p-6 text-center">
+      <h2 className="text-orange-500 font-black text-2xl mb-4 uppercase tracking-tighter italic">ERROR: {errorMsg}</h2>
+      <Link href="/" className="text-gray-500 underline uppercase text-[10px] font-black italic tracking-widest transition-colors hover:text-orange-500">Back to Library</Link>
+    </div>
+  );
 
-  const isEP = (title: string) => {
-    const t = title.toLowerCase();
-    return t.endsWith('-ep') || t.endsWith(' - ep');
-  };
-
-  const sortedByScore = [...reviews].sort((a, b) => b.score - a.score);
-  const recentDigs = [...reviews].sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
-  
-  const topEPs = sortedByScore.filter(rev => isEP(rev.title)).slice(0, 10);
-  const topLPs = sortedByScore.filter(rev => !isEP(rev.title)).slice(0, 10);
-
-  const genres = [
-    { title: "The Scene / Hip-Hop", id: "hiphop", data: sortedByScore.filter(r => !isEP(r.title) && (r.genre?.includes('Hip Hop') || r.genre?.includes('Rap')) && !r.genre?.includes('J-')).slice(0, 5) },
-    { title: "The Scene / Rock", id: "rock", data: sortedByScore.filter(r => !isEP(r.title) && r.genre?.includes('Rock') && !r.genre?.includes('J-')).slice(0, 5) },
-    { title: "The Scene / R&B & Soul", id: "rb", data: sortedByScore.filter(r => !isEP(r.title) && (r.genre?.includes('R&B') || r.genre?.includes('Soul'))).slice(0, 5) },
-    { title: "The Scene / Electronic", id: "elec", data: sortedByScore.filter(r => !isEP(r.title) && (r.genre?.includes('Electronic') || r.genre?.includes('Dance'))).slice(0, 5) },
-    { title: "The Scene / J-Hip Hop", id: "jhiphop", data: sortedByScore.filter(r => !isEP(r.title) && r.genre === 'J-Hip Hop').slice(0, 5) },
-    { title: "The Scene / J-Rock", id: "jrock", data: sortedByScore.filter(r => !isEP(r.title) && r.genre === 'J-Rock').slice(0, 5) },
-    { title: "The Scene / J-Pop", id: "jpop", data: sortedByScore.filter(r => !isEP(r.title) && r.genre === 'J-Pop').slice(0, 5) }
-  ];
-
-  if (isLoading) return <div className="min-h-screen bg-[#121212] flex items-center justify-center text-orange-500 font-black italic animate-pulse">SYNCING ARCHIVE...</div>;
+  const topThreeRankings = myRankings.slice(0, 3);
+  const remainingRankings = myRankings.slice(3);
 
   return (
-    <>
-      <main className="min-h-screen bg-[#121212] text-white p-4 md:p-8 font-sans overflow-x-hidden text-left pt-12 md:pt-8">
-        <div className="max-w-6xl mx-auto space-y-20 md:space-y-32">
-          
-          <header className="flex justify-between items-center mb-8">
-            <div className="flex items-center gap-4 md:gap-5">
-              <SidebarMenu />
+    <main className="min-h-screen bg-[#121212] text-white p-4 md:p-12 pt-12 md:pt-8 font-sans overflow-x-hidden text-left">
+      <div className="max-w-4xl mx-auto">
+        <header className="flex justify-between items-center mb-10">
+          <Link href="/" className="text-gray-500 hover:text-orange-500 text-[10px] font-black uppercase italic tracking-widest transition-colors">← Library</Link>
+          <h1 className="text-xl font-black italic text-orange-500 uppercase leading-none select-none">MY DIGS.</h1>
+        </header>
 
-              <div className="text-left">
-                <h1 className="text-xl md:text-2xl font-black italic tracking-tighter text-orange-500 uppercase leading-none">MY DIGS.</h1>
-                <p className="text-[7px] text-gray-600 font-bold uppercase tracking-[0.3em] mt-1">Micro Archive // 2026</p>
-              </div>
-            </div>
+        <div className="relative h-56 md:h-80 w-full mb-12 md:mb-16 overflow-hidden rounded-[1.5rem] md:rounded-[2rem] border border-gray-800 shadow-2xl bg-gray-900">
+          {artist?.images?.[0]?.url && (
+            <img src={artist.images[0].url} className="w-full h-full object-cover opacity-20 blur-xl scale-110" alt="" />
+          )}
+          <div className="absolute inset-0 flex items-center justify-center px-4">
+            <h1 className="text-3xl sm:text-4xl md:text-7xl font-black italic tracking-tighter text-white uppercase text-center leading-none break-words max-w-full">
+              {artist?.name || "Unknown Artist"}
+            </h1>
+          </div>
+        </div>
+
+        {myRankings.length > 0 && (
+          <section className="mb-16 md:mb-20 px-1 md:px-0">
+            <h2 className="text-xl md:text-2xl font-black italic text-white uppercase tracking-tighter mb-8 flex items-center gap-4">
+              My Rankings <div className="flex-1 h-px bg-orange-500/20"></div>
+            </h2>
             
-            <div className="flex items-center gap-2">
-              <Link href="/ranking" className="flex border border-gray-800 hover:border-orange-500 text-gray-500 px-3 py-2 rounded-xl font-black text-[8px] md:text-[9px] transition-all items-center italic uppercase">Global Ranking</Link>
-              <Link href="/review" className="bg-orange-500 text-black px-3 py-2 rounded-xl font-black text-[8px] md:text-[10px] transition-all">+ NEW DIG</Link>
-              
-              <Link href="/profile" className="block group ml-1" aria-label="Identity Profile">
-                <div className="w-7 h-7 md:w-8 md:h-8 rounded-full bg-gray-900 border border-gray-800 overflow-hidden flex items-center justify-center group-hover:border-orange-500 transition-all">
-                  {avatarUrl ? (
-                    <img src={avatarUrl} alt="Avatar" className="w-full h-full object-cover" />
-                  ) : (
-                    <span className="text-[7px] font-black tracking-tighter text-gray-600 group-hover:text-orange-500 transition-colors">
-                      ID
-                    </span>
-                  )}
-                </div>
-              </Link>
-            </div>
-          </header>
-
-          <section className="relative">
-            <h2 className="text-[10px] font-black border-l-2 border-orange-500 pl-3 uppercase tracking-[0.2em] text-gray-500 mb-6">Recent Collection</h2>
-            <div ref={carouselRef} className="flex gap-4 overflow-x-auto no-scrollbar pb-4">
-              {recentDigs.map((rev) => (
-                <div key={rev.id} className="flex-none w-[130px] md:w-[140px] group text-left">
-                  <Link href={`/review/detail?id=${rev.id}`} className="block aspect-square rounded-lg overflow-hidden mb-3 bg-gray-900 border border-white/5 transition-all group-hover:border-orange-500/50">
-                    <img src={rev.image} className="w-full h-full object-cover group-hover:scale-110 transition-transform duration-500" alt="" />
+            <div className="grid gap-4">
+              {topThreeRankings.map((rev) => {
+                const displayRank = myRankings.findIndex(r => r.score === rev.score) + 1;
+                return (
+                  <Link key={rev.id} href={`/review/detail?id=${rev.id}`} className="group flex items-center bg-[#1a1a1a] p-3 md:p-4 rounded-[1.5rem] md:rounded-3xl border border-gray-800 hover:border-orange-500/50 transition-all">
+                    <div className="flex-none w-10 md:w-14 text-2xl md:text-4xl font-black italic text-orange-500/20 group-hover:text-orange-500 transition-colors -ml-1 md:-ml-4 mr-2 flex items-center justify-center">
+                      #{displayRank}
+                    </div>
+                    <img src={rev.image} className="w-12 h-12 md:w-16 md:h-16 rounded-lg md:rounded-xl object-cover mr-4 md:mr-6 shadow-xl flex-none" alt="" />
+                    <div className="flex-1 min-w-0">
+                      <h3 className="font-black text-[11px] md:text-lg uppercase italic truncate group-hover:text-orange-500 transition-colors">{rev.title}</h3>
+                    </div>
+                    <div className="text-right ml-2 md:ml-4 flex-none">
+                      <div className="text-xl md:text-3xl font-black text-orange-500 italic">
+                        {calculateScore(rev.ratings, rev.tracks)}
+                      </div>
+                    </div>
                   </Link>
-                  <h3 className="font-bold text-[9px] uppercase italic truncate mb-0.5">{rev.title}</h3>
-                  <Link href={`/artist?id=${rev.artist_id}`} className="text-[8px] text-gray-600 font-bold uppercase truncate block hover:text-orange-500 transition-colors">{rev.artist}</Link>
-                  <span className="text-lg font-black text-orange-500 italic">{rev.score.toFixed(1)}</span>
-                </div>
-              ))}
+                );
+              })}
             </div>
+
+            {remainingRankings.length > 0 && (
+              <div>
+                <div 
+                  className={`grid gap-4 transition-all duration-500 ease-in-out overflow-hidden ${
+                    showAllRankings ? 'max-h-[3000px] opacity-100 mt-4' : 'max-h-0 opacity-0 mt-0'
+                  }`}
+                >
+                  {remainingRankings.map((rev) => {
+                    const displayRank = myRankings.findIndex(r => r.score === rev.score) + 1;
+                    return (
+                      <Link key={rev.id} href={`/review/detail?id=${rev.id}`} className="group flex items-center bg-[#1a1a1a] p-3 md:p-4 rounded-[1.5rem] md:rounded-3xl border border-gray-800 hover:border-orange-500/50 transition-all">
+                        <div className="flex-none w-10 md:w-14 text-2xl md:text-4xl font-black italic text-orange-500/20 group-hover:text-orange-500 transition-colors -ml-1 md:-ml-4 mr-2 flex items-center justify-center">
+                          #{displayRank}
+                        </div>
+                        <img src={rev.image} className="w-12 h-12 md:w-16 md:h-16 rounded-lg md:rounded-xl object-cover mr-4 md:mr-6 shadow-xl flex-none" alt="" />
+                        <div className="flex-1 min-w-0">
+                          <h3 className="font-black text-[11px] md:text-lg uppercase italic truncate group-hover:text-orange-500 transition-colors">{rev.title}</h3>
+                        </div>
+                        <div className="text-right ml-2 md:ml-4 flex-none">
+                          <div className="text-xl md:text-3xl font-black text-orange-500 italic">
+                            {calculateScore(rev.ratings, rev.tracks)}
+                          </div>
+                        </div>
+                      </Link>
+                    );
+                  })}
+                </div>
+
+                <button
+                  onClick={() => setShowAllRankings(!showAllRankings)}
+                  className="w-full mt-4 py-3 md:py-4 bg-[#1a1a1a]/60 hover:bg-[#1a1a1a] border border-gray-800/80 hover:border-orange-500/40 rounded-2xl text-[9px] md:text-[10px] font-black text-gray-500 hover:text-orange-500 uppercase italic tracking-[0.3em] transition-all flex items-center justify-center gap-2 active:scale-[0.99]"
+                >
+                  <span>
+                    {showAllRankings ? 'CLOSE ARCHIVE' : `VIEW ALL (${myRankings.length})`}
+                  </span>
+                  <span className={`text-[8px] transition-transform duration-300 ${showAllRankings ? 'rotate-180 text-orange-500' : ''}`}>
+                    ▼
+                  </span>
+                </button>
+              </div>
+            )}
           </section>
+        )}
 
-          <RankingSection title="The Grails / LPs" data={topLPs} />
-          <RankingSection title="Short Archive / EPs" data={topEPs} />
+        {(artistEditorial?.brands?.length > 0 || artistEditorial?.style_note) && (
+          <section className="px-1 md:px-0 mb-16 md:mb-20">
+            <div className="flex justify-between items-end mb-6 pb-4 border-b border-gray-900">
+              <div className="flex items-center gap-3">
+                <h2 className="text-[10px] font-black text-orange-500 uppercase tracking-[0.3em] italic">
+                  Style & Culture // Worn Brands
+                </h2>
+              </div>
+              {artistEditorial?.brands?.length > 2 && (
+                <span className="text-[8px] font-bold text-gray-700 uppercase italic tracking-widest">Swipe →</span>
+              )}
+            </div>
 
-          <section className="relative">
-            <h2 className="text-[10px] font-black border-l-2 border-orange-500 pl-3 uppercase tracking-[0.2em] text-gray-500 mb-6">Go Deeper</h2>
-            <div ref={trendRef} className="flex gap-4 overflow-x-auto no-scrollbar pb-4">
-              {trends.map((album) => (
-                <Link href={`/review?id=${album.id}`} key={album.id} className="flex-none w-[160px] md:w-[180px] group">
-                  <div className="aspect-square rounded-2xl overflow-hidden mb-4 bg-gray-900 border border-gray-800 relative shadow-2xl group-hover:border-orange-500 transition-all">
-                    <img src={album.image} className="w-full h-full object-cover opacity-80 group-hover:opacity-100 group-hover:scale-110 transition-all duration-700" alt="" />
-                    <div className="absolute inset-0 bg-gradient-to-t from-black/60 to-transparent" />
-                    <div className="absolute bottom-3 left-3 right-3">
-                      <p className="text-[7px] text-orange-500 font-black italic uppercase mb-1">New Entry</p>
-                      <h3 className="font-black text-[9px] uppercase italic truncate">{album.name}</h3>
+            {artistEditorial?.style_note && (
+              <p className="text-[10px] md:text-xs text-gray-400 font-bold leading-relaxed mb-6 border-l-2 border-orange-500/50 pl-3 whitespace-pre-wrap italic">
+                {artistEditorial.style_note}
+              </p>
+            )}
+
+            {artistEditorial?.brands?.length > 0 && (
+              <div className="flex overflow-x-auto gap-4 md:gap-5 pb-4 pt-1 scrollbar-hide snap-x">
+                {artistEditorial.brands.map((brand: any, idx: number) => (
+                  <div 
+                    key={idx} 
+                    className="flex-none w-36 sm:w-44 bg-[#1a1a1a] border border-gray-800 hover:border-orange-500/60 rounded-2xl p-4 flex flex-col justify-between aspect-[4/3] group transition-all duration-300 snap-start shadow-xl relative overflow-hidden"
+                  >
+                    <div className="flex justify-between items-center z-10">
+                      <span className="text-[7px] font-black text-gray-600 group-hover:text-orange-500/80 uppercase tracking-[0.2em] transition-colors">
+                        {brand.tag || "ARCHIVE"}
+                      </span>
+                      <span className="text-[8px] text-gray-800 group-hover:text-orange-500 font-black italic transition-colors">
+                        0{idx + 1}
+                      </span>
+                    </div>
+
+                    <div className="my-auto flex items-center justify-center h-14 px-2 z-10">
+                      {brand.logo ? (
+                        <img 
+                          src={brand.logo} 
+                          alt={brand.name} 
+                          className="max-h-full max-w-full object-contain filter grayscale contrast-125 group-hover:grayscale-0 transition-all duration-500"
+                        />
+                      ) : (
+                        <span className="text-sm md:text-base font-black italic text-white group-hover:text-orange-500 uppercase tracking-tighter text-center leading-none transition-colors break-words">
+                          {brand.name}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="border-t border-gray-800/60 pt-2 flex justify-between items-center z-10">
+                      <span className="text-[9px] font-black text-gray-400 group-hover:text-white uppercase tracking-widest truncate">
+                        {brand.name}
+                      </span>
+                    </div>
+
+                    <div className="absolute -bottom-3 -right-2 text-4xl font-black italic text-white/[0.02] group-hover:text-orange-500/[0.05] pointer-events-none select-none uppercase tracking-tighter transition-colors">
+                      {brand.name}
                     </div>
                   </div>
+                ))}
+              </div>
+            )}
+          </section>
+        )}
+
+        <section className="px-1 md:px-0 pb-12">
+          <div className="flex justify-between items-end mb-6 pb-4 border-b border-gray-900">
+            <h2 className="text-[10px] font-black text-gray-500 uppercase tracking-[0.3em]">Discography</h2>
+            <span className="text-[8px] font-bold text-gray-700 uppercase italic tracking-widest">Swipe →</span>
+          </div>
+          
+          <div className="flex overflow-x-auto gap-4 md:gap-6 pb-6 pt-1 scrollbar-hide snap-x">
+            {albums.map((album) => {
+              const isRated = myRankings.some(r => String(r.id) === String(album.id));
+              return (
+                <div key={album.id} className="flex-none w-36 sm:w-44 md:w-48 group relative snap-start">
+                  <Link href={`/review?id=${album.id}`}>
+                    <div className={`relative aspect-square mb-3 overflow-hidden rounded-xl md:rounded-2xl border transition-all duration-500 shadow-xl 
+                      ${isRated ? 'border-orange-500 shadow-orange-500/20' : 'border-gray-800 group-hover:border-gray-500'}`}>
+                      <img 
+                        src={album.images?.[0]?.url} 
+                        className={`w-full h-full object-cover transition-all duration-700 group-hover:scale-110 
+                          ${isRated ? '' : 'grayscale hover:grayscale-0'}`} 
+                        alt="" 
+                      />
+                      {isRated && (
+                        <div className="absolute top-2 right-2 md:top-3 md:right-3 bg-orange-500 text-black text-[7px] md:text-[8px] font-black px-1.5 md:px-2 py-0.5 rounded-full shadow-lg">
+                          DIGGED
+                        </div>
+                      )}
+                    </div>
+                    <h3 className="font-bold text-[10px] md:text-xs line-clamp-2 leading-tight group-hover:text-orange-500 transition-colors px-1">
+                      {album.name}
+                    </h3>
+                    <p className="text-[8px] md:text-[10px] text-gray-700 font-bold mt-1.5 px-1 italic">
+                      {album.release_date ? new Date(album.release_date).getFullYear() : "----"}
+                    </p>
+                  </Link>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+
+        {/* ★追加：関連アーティスト（客演優先 → 同ジャンル補完で最大10人） */}
+        {relatedArtists.length > 0 && (
+          <section className="px-1 md:px-0 pb-20 pt-4">
+            <div className="flex justify-between items-end mb-6 pb-4 border-b border-gray-900">
+              <h2 className="text-[10px] font-black text-gray-500 uppercase tracking-[0.3em]">Related Artists</h2>
+              <span className="text-[8px] font-bold text-gray-700 uppercase italic tracking-widest">Dig Next</span>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-3">
+              {relatedArtists.map((rel) => (
+                <Link
+                  key={rel.id}
+                  href={`/artist?id=${rel.id}`}
+                  className="group bg-[#1a1a1a] border border-gray-800 hover:border-orange-500/60 rounded-2xl p-3.5 flex flex-col justify-between min-h-[76px] transition-all active:scale-95 shadow-lg"
+                >
+                  <div className="flex justify-between items-center mb-2">
+                    <span className={`text-[7px] font-black uppercase tracking-[0.15em] ${rel.isFeat ? 'text-orange-500' : 'text-gray-600'}`}>
+                      {rel.reason}
+                    </span>
+                    <span className="text-[9px] text-gray-700 group-hover:text-orange-500 transition-colors">↗</span>
+                  </div>
+                  <span className="font-black text-[11px] md:text-xs uppercase italic text-white group-hover:text-orange-500 truncate transition-colors">
+                    {rel.name}
+                  </span>
                 </Link>
               ))}
             </div>
           </section>
-
-          <div className="space-y-12 md:space-y-32">
-            {genres.map((g, idx) => (
-              <div key={idx} className="space-y-8">
-                <button 
-                  onClick={() => setOpenGenre(openGenre === g.id ? null : g.id)}
-                  className="w-full flex md:hidden justify-between items-center text-[10px] font-black border-l-2 border-orange-500 pl-3 uppercase tracking-[0.2em] text-gray-500 py-2"
-                >
-                  <span>{g.title}</span>
-                  <span className={`text-[8px] transition-transform ${openGenre === g.id ? 'rotate-180' : ''}`}>▼</span>
-                </button>
-                <div className={`${openGenre === g.id ? 'block' : 'hidden'} md:block transition-all`}>
-                  <RankingSection title={g.title} data={g.data} hideTitleOnMobile={true} />
-                </div>
-              </div>
-            ))}
-          </div>
-
-          <footer className="mt-20 border-t border-gray-900 pt-10 flex gap-12 opacity-50">
-            <div><div className="text-2xl md:text-3xl font-black text-white">{reviews.length}</div><div className="text-[7px] text-gray-600 uppercase font-bold tracking-[0.2em]">Total Archive</div></div>
-            <div><div className="text-2xl md:text-3xl font-black text-white">{reviews.reduce((acc, curr) => acc + (curr.tracks?.length || 0), 0)}</div><div className="text-[7px] text-gray-600 uppercase font-bold tracking-[0.2em]">Tracks Logged</div></div>
-          </footer>
-        </div>
-      </main>
-
-      <div className={`fixed inset-0 z-50 transition-opacity duration-300 ${isMenuOpen ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'}`}>
-        
-        <div 
-          className="absolute inset-0 bg-black/70 backdrop-blur-sm" 
-          onClick={() => setIsMenuOpen(false)} 
-        />
-
-        <div className={`absolute top-0 left-0 h-full w-64 md:w-72 bg-[#050505] border-r border-[#1a1a1a] transform transition-transform duration-500 ease-[cubic-bezier(0.16,1,0.3,1)] flex flex-col ${isMenuOpen ? 'translate-x-0' : '-translate-x-full'}`}>
-          
-          <div className="p-6 md:p-8 flex justify-between items-center border-b border-[#1a1a1a]">
-            <span className="text-[9px] font-black text-[#ff6b00] tracking-[0.4em] uppercase">MENU</span>
-            <button onClick={() => setIsMenuOpen(false)} className="text-[10px] text-[#444444] hover:text-white tracking-widest uppercase font-bold transition-colors">
-              ✕
-            </button>
-          </div>
-
-          <nav className="flex-1 px-8 py-12 flex flex-col gap-10">
-            <Link href="/" onClick={() => setIsMenuOpen(false)} className="text-sm font-black tracking-[0.2em] uppercase text-[#888888] hover:text-[#ff6b00] transition-colors">
-              HOME
-            </Link>
-            <Link href="/profile" onClick={() => setIsMenuOpen(false)} className="text-sm font-black tracking-[0.2em] uppercase text-[#888888] hover:text-[#ff6b00] transition-colors">
-              PROFILE
-            </Link>
-            <Link href="/review" onClick={() => setIsMenuOpen(false)} className="text-sm font-black tracking-[0.2em] uppercase text-[#888888] hover:text-[#ff6b00] transition-colors">
-              NEW DIG
-            </Link>
-            <Link href="/ranking" onClick={() => setIsMenuOpen(false)} className="text-sm font-black tracking-[0.2em] uppercase text-[#888888] hover:text-[#ff6b00] transition-colors">
-              RANKING
-            </Link>
-          </nav>
-
-          <div className="p-8 border-t border-[#1a1a1a]">
-            <p className="text-[8px] text-[#444444] font-bold tracking-[0.4em] uppercase italic">
-              MY DIGS. // Micro Archive
-            </p>
-          </div>
-        </div>
+        )}
       </div>
-    </>
+    </main>
   );
 }
 
-function RankingSection({ title, data, hideTitleOnMobile = false }: { title: string, data: any[], hideTitleOnMobile?: boolean }) {
-  if (data.length === 0) return null;
+export default function ArtistPage() {
   return (
-    <section>
-      <h2 className={`text-[10px] font-black border-l-2 border-orange-500 pl-3 uppercase tracking-[0.2em] text-gray-500 mb-8 ${hideTitleOnMobile ? 'hidden md:block' : 'block'}`}>{title}</h2>
-      <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-4 md:gap-8">
-        {data.map((review, index) => {
-          const displayRank = data.findIndex(r => r.score === review.score) + 1;
-          
-          return (
-            <div key={review.id} className="group relative">
-              <Link href={`/review/detail?id=${review.id}`}>
-                <div className="relative aspect-square mb-3 rounded-[1.2rem] overflow-hidden bg-gray-900 border border-gray-800 shadow-xl group-hover:border-orange-500 transition-all">
-                  <img src={review.image} className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-110" alt="" />
-                  <div className="absolute top-2 left-2 bg-black/80 text-white w-6 h-6 flex items-center justify-center rounded-full font-black italic text-[8px] border border-white/10">#{displayRank}</div>
-                  <div className="absolute bottom-2 right-2 bg-orange-500 text-black font-black italic px-1.5 py-0.5 rounded-lg text-[8px] opacity-0 group-hover:opacity-100 transition-opacity duration-300 shadow-2xl">
-                    {review.score.toFixed(1)}
-                  </div>
-                </div>
-                <h3 className="px-1 font-black text-[9px] md:text-[10px] uppercase italic truncate mb-0.5 group-hover:text-orange-500 transition-colors">{review.title}</h3>
-              </Link>
-              <Link href={`/artist?id=${review.artist_id || review.artistId}`} className="px-1 text-[7px] text-gray-600 font-bold uppercase truncate block hover:text-orange-500 transition-colors">{review.artist}</Link>
-            </div>
-          );
-        })}
-      </div>
-    </section>
+    <Suspense fallback={<div className="bg-[#121212] min-h-screen" />}>
+      <ArtistContent />
+    </Suspense>
   );
 }
