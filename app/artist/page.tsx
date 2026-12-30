@@ -61,13 +61,14 @@ function ArtistContent() {
           return;
         }
 
-        const res = await fetch(`https://itunes.apple.com/lookup?id=${id}&entity=album&limit=200&lang=en_us`);
+        // ★修正：&country=JP を追加
+        const res = await fetch(`https://itunes.apple.com/lookup?id=${id}&entity=album&limit=200&country=JP&lang=en_us`);
         
         if (!res.ok) throw new Error('iTunes Network Error');
         const data = await res.json();
 
         let mainArtistName = "Unknown Artist";
-        let mainGenre = "Hip Hop";
+        let mainGenre = "Hip-Hop/Rap";
 
         if (!data.results || data.results.length === 0) {
           setArtist({ name: mainArtistName, images: [] });
@@ -75,7 +76,7 @@ function ArtistContent() {
         } else {
           const artistInfo = data.results[0];
           mainArtistName = artistInfo.artistName || "Unknown Artist";
-          mainGenre = artistInfo.primaryGenreName || "Hip Hop";
+          mainGenre = artistInfo.primaryGenreName || "Hip-Hop/Rap";
           const seenCollectionIds = new Set();
           
           const albumList = data.results.slice(1)
@@ -135,7 +136,8 @@ function ArtistContent() {
             const addedIds = new Set<string>([String(id)]);
             const addedNames = new Set<string>([mainArtistName.toLowerCase()]);
 
-            const songsRes = await fetch(`https://itunes.apple.com/lookup?id=${id}&entity=song&limit=150&lang=en_us`);
+            // ★修正：&country=JP を追加
+            const songsRes = await fetch(`https://itunes.apple.com/lookup?id=${id}&entity=song&limit=150&country=JP&lang=en_us`);
             if (songsRes.ok) {
               const songsData = await songsRes.json();
               const tracks = (songsData.results || []).slice(1);
@@ -159,16 +161,36 @@ function ArtistContent() {
                 .sort((a, b) => b[1] - a[1])
                 .slice(0, 6);
 
+              const mainGenreLower = mainGenre.toLowerCase();
+
               const featLookups = await Promise.all(
                 topFeats.map(async ([featName, count]) => {
                   try {
-                    const r = await fetch(`https://itunes.apple.com/search?term=${encodeURIComponent(featName)}&entity=musicArtist&limit=1&lang=en_us`);
+                    // ★修正：&country=JP を追加し、limit=5 で複数候補を取得してジャンル照合
+                    const r = await fetch(`https://itunes.apple.com/search?term=${encodeURIComponent(featName)}&entity=musicArtist&limit=5&country=JP&lang=en_us`);
                     const d = await r.json();
-                    const found = d.results?.[0];
-                    if (found && found.artistId) {
+                    const candidates = d.results || [];
+                    if (candidates.length === 0) return null;
+
+                    const targetNameLower = featName.toLowerCase();
+
+                    const isGenreMatch = (c: any) => {
+                      const g = (c.primaryGenreName || "").toLowerCase();
+                      if (!g) return false;
+                      return g === mainGenreLower || g.includes(mainGenreLower) || mainGenreLower.includes(g);
+                    };
+
+                    // 優先度: 1. 名前完全一致＋同ジャンル → 2. 同ジャンル → 3. 名前完全一致 → 4. 先頭
+                    const bestMatch =
+                      candidates.find((c: any) => (c.artistName || "").toLowerCase() === targetNameLower && isGenreMatch(c)) ||
+                      candidates.find((c: any) => isGenreMatch(c)) ||
+                      candidates.find((c: any) => (c.artistName || "").toLowerCase() === targetNameLower) ||
+                      candidates[0];
+
+                    if (bestMatch && bestMatch.artistId) {
                       return {
-                        id: String(found.artistId),
-                        name: found.artistName,
+                        id: String(bestMatch.artistId),
+                        name: bestMatch.artistName,
                         reason: `FEAT. ×${count}`,
                         isFeat: true,
                       };
@@ -190,7 +212,8 @@ function ArtistContent() {
             }
 
             if (relatedList.length < 10) {
-              const genreRes = await fetch(`https://itunes.apple.com/search?term=${encodeURIComponent(mainGenre)}&entity=album&limit=40&lang=en_us`);
+              // ★修正：&country=JP を追加
+              const genreRes = await fetch(`https://itunes.apple.com/search?term=${encodeURIComponent(mainGenre)}&entity=album&limit=40&country=JP&lang=en_us`);
               if (genreRes.ok) {
                 const genreData = await genreRes.json();
                 const items = genreData.results || [];
