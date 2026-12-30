@@ -42,20 +42,25 @@ function ArtistContent() {
 
   useEffect(() => {
     const fetchArtistData = async () => {
-      if (!id) return;
+      if (!id || id === "undefined" || id === "null") {
+        setErrorMsg("Artist ID not found.");
+        setIsLoading(false);
+        return;
+      }
+
       setIsLoading(true);
       setErrorMsg("");
       setShowAllRankings(false);
       setArtistEditorial(null);
       setRelatedArtists([]);
 
-      const { data: { user } } = await supabase.auth.getUser();
-      if (!user) {
-        router.push('/login');
-        return;
-      }
-
       try {
+        const { data: { user } } = await supabase.auth.getUser();
+        if (!user) {
+          router.push('/login');
+          return;
+        }
+
         const res = await fetch(`https://itunes.apple.com/lookup?id=${id}&entity=album&limit=200&lang=en_us`);
         
         if (!res.ok) throw new Error('iTunes Network Error');
@@ -118,20 +123,18 @@ function ArtistContent() {
           .from('artist_editorials')
           .select('*')
           .eq('artist_id', id)
-          .single();
+          .maybeSingle();
 
         if (edData) {
           setArtistEditorial(edData);
         }
 
-        // ★追加：関連アーティストの自動取得（1. 客演優先 -> 2. 同ジャンル補完）
         const fetchRelated = async () => {
           try {
             const relatedList: RelatedArtist[] = [];
             const addedIds = new Set<string>([String(id)]);
             const addedNames = new Set<string>([mainArtistName.toLowerCase()]);
 
-            // 1. 楽曲一覧から客演（feat.）アーティストをカウント
             const songsRes = await fetch(`https://itunes.apple.com/lookup?id=${id}&entity=song&limit=150&lang=en_us`);
             if (songsRes.ok) {
               const songsData = await songsRes.json();
@@ -152,7 +155,6 @@ function ArtistContent() {
                 }
               });
 
-              // 共演回数が多い順に最大6名をピックアップしてArtist IDを取得
               const topFeats = Object.entries(featCounts)
                 .sort((a, b) => b[1] - a[1])
                 .slice(0, 6);
@@ -187,7 +189,6 @@ function ArtistContent() {
               });
             }
 
-            // 2. 10人に満たない分を同ジャンルのアーティストで補完
             if (relatedList.length < 10) {
               const genreRes = await fetch(`https://itunes.apple.com/search?term=${encodeURIComponent(mainGenre)}&entity=album&limit=40&lang=en_us`);
               if (genreRes.ok) {
@@ -221,8 +222,9 @@ function ArtistContent() {
         
       } catch (e) {
         setErrorMsg("Network Error. Please try again.");
+      } finally {
+        setIsLoading(false);
       }
-      setIsLoading(false);
     };
     fetchArtistData();
   }, [id, router]);
@@ -434,7 +436,6 @@ function ArtistContent() {
           </div>
         </section>
 
-        {/* ★追加：関連アーティスト（客演優先 → 同ジャンル補完で最大10人） */}
         {relatedArtists.length > 0 && (
           <section className="px-1 md:px-0 pb-20 pt-4">
             <div className="flex justify-between items-end mb-6 pb-4 border-b border-gray-900">
