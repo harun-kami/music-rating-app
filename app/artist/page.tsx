@@ -5,6 +5,13 @@ import { useSearchParams, useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { supabase } from '@/lib/supabase';
 
+interface RelatedArtist {
+  id: string;
+  name: string;
+  reason: string;
+  isFeat: boolean;
+}
+
 function ArtistContent() {
   const searchParams = useSearchParams();
   const id = searchParams.get('id');
@@ -16,9 +23,8 @@ function ArtistContent() {
   const [errorMsg, setErrorMsg] = useState("");
   
   const [showAllRankings, setShowAllRankings] = useState(false);
-
-  // ★追加：アーティストのファッション・カルチャー情報
   const [artistEditorial, setArtistEditorial] = useState<any>(null);
+  const [relatedArtists, setRelatedArtists] = useState<RelatedArtist[]>([]);
 
   const calculateScore = (ratings: any, tracks: any[]) => {
     if (!ratings || !tracks || tracks.length === 0) return "0.0";
@@ -39,6 +45,9 @@ function ArtistContent() {
       if (!id) return;
       setIsLoading(true);
       setErrorMsg("");
+      setShowAllRankings(false);
+      setArtistEditorial(null);
+      setRelatedArtists([]);
 
       const { data: { user } } = await supabase.auth.getUser();
       if (!user) {
@@ -52,11 +61,16 @@ function ArtistContent() {
         if (!res.ok) throw new Error('iTunes Network Error');
         const data = await res.json();
 
+        let mainArtistName = "Unknown Artist";
+        let mainGenre = "Hip Hop";
+
         if (!data.results || data.results.length === 0) {
-          setArtist({ name: "Unknown Artist", images: [] });
+          setArtist({ name: mainArtistName, images: [] });
           setAlbums([]);
         } else {
           const artistInfo = data.results[0];
+          mainArtistName = artistInfo.artistName || "Unknown Artist";
+          mainGenre = artistInfo.primaryGenreName || "Hip Hop";
           const seenCollectionIds = new Set();
           
           const albumList = data.results.slice(1)
@@ -85,7 +99,7 @@ function ArtistContent() {
             );
 
           setArtist({
-            name: artistInfo.artistName,
+            name: mainArtistName,
             images: [{ url: albumList[0]?.images[0]?.url || "" }] 
           });
           setAlbums(albumList);
@@ -100,7 +114,6 @@ function ArtistContent() {
         const sorted = (revData || []).sort((a: any, b: any) => b.score - a.score);
         setMyRankings(sorted);
 
-        // ★追加：Supabaseからアーティストのブランド・カルチャー情報を取得
         const { data: edData } = await supabase
           .from('artist_editorials')
           .select('*')
@@ -110,6 +123,101 @@ function ArtistContent() {
         if (edData) {
           setArtistEditorial(edData);
         }
+
+        // ★追加：関連アーティストの自動取得（1. 客演優先 -> 2. 同ジャンル補完）
+        const fetchRelated = async () => {
+          try {
+            const relatedList: RelatedArtist[] = [];
+            const addedIds = new Set<string>([String(id)]);
+            const addedNames = new Set<string>([mainArtistName.toLowerCase()]);
+
+            // 1. 楽曲一覧から客演（feat.）アーティストをカウント
+            const songsRes = await fetch(`https://itunes.apple.com/lookup?id=${id}&entity=song&limit=150&lang=en_us`);
+            if (songsRes.ok) {
+              const songsData = await songsRes.json();
+              const tracks = (songsData.results || []).slice(1);
+              const featCounts: { [name: string]: number } = {};
+
+              tracks.forEach((t: any) => {
+                const trackName = t.trackName || "";
+                const featMatch = trackName.match(/[\(\[](?:feat\.?|ft\.?)\s+([^\)\]]+)[\)\]]/i);
+                if (featMatch && featMatch[1]) {
+                  const names = featMatch[1].split(/\s*(?:,|&|\band\b)\s*/i);
+                  names.forEach((rawName: string) => {
+                    const clean = rawName.trim();
+                    if (clean && clean.toLowerCase() !== mainArtistName.toLowerCase()) {
+                      featCounts[clean] = (featCounts[clean] || 0) + 1;
+                    }
+                  });
+                }
+              });
+
+              // 共演回数が多い順に最大6名をピックアップしてArtist IDを取得
+              const topFeats = Object.entries(featCounts)
+                .sort((a, b) => b[1] - a[1])
+                .slice(0, 6);
+
+              const featLookups = await Promise.all(
+                topFeats.map(async ([featName, count]) => {
+                  try {
+                    const r = await fetch(`https://itunes.apple.com/search?term=${encodeURIComponent(featName)}&entity=musicArtist&limit=1&lang=en_us`);
+                    const d = await r.json();
+                    const found = d.results?.[0];
+                    if (found && found.artistId) {
+                      return {
+                        id: String(found.artistId),
+                        name: found.artistName,
+                        reason: `FEAT. ×${count}`,
+                        isFeat: true,
+                      };
+                    }
+                  } catch {
+                    return null;
+                  }
+                  return null;
+                })
+              );
+
+              featLookups.forEach((item) => {
+                if (item && !addedIds.has(item.id) && !addedNames.has(item.name.toLowerCase())) {
+                  addedIds.add(item.id);
+                  addedNames.add(item.name.toLowerCase());
+                  relatedList.push(item);
+                }
+              });
+            }
+
+            // 2. 10人に満たない分を同ジャンルのアーティストで補完
+            if (relatedList.length < 10) {
+              const genreRes = await fetch(`https://itunes.apple.com/search?term=${encodeURIComponent(mainGenre)}&entity=album&limit=40&lang=en_us`);
+              if (genreRes.ok) {
+                const genreData = await genreRes.json();
+                const items = genreData.results || [];
+                for (const item of items) {
+                  if (relatedList.length >= 10) break;
+                  const aId = String(item.artistId || "");
+                  const aName = item.artistName || "";
+                  if (aId && aName && !addedIds.has(aId) && !addedNames.has(aName.toLowerCase()) && aName !== "Various Artists") {
+                    addedIds.add(aId);
+                    addedNames.add(aName.toLowerCase());
+                    relatedList.push({
+                      id: aId,
+                      name: aName,
+                      reason: mainGenre.toUpperCase(),
+                      isFeat: false,
+                    });
+                  }
+                }
+              }
+            }
+
+            setRelatedArtists(relatedList.slice(0, 10));
+          } catch (err) {
+            console.error("Related artists fetch failed:", err);
+          }
+        };
+
+        fetchRelated();
         
       } catch (e) {
         setErrorMsg("Network Error. Please try again.");
@@ -222,7 +330,6 @@ function ArtistContent() {
           </section>
         )}
 
-        {/* ★追加：ファッション・ブランド＆カルチャーセクション（データがある時だけ表示） */}
         {(artistEditorial?.brands?.length > 0 || artistEditorial?.style_note) && (
           <section className="px-1 md:px-0 mb-16 md:mb-20">
             <div className="flex justify-between items-end mb-6 pb-4 border-b border-gray-900">
@@ -249,7 +356,6 @@ function ArtistContent() {
                     key={idx} 
                     className="flex-none w-36 sm:w-44 bg-[#1a1a1a] border border-gray-800 hover:border-orange-500/60 rounded-2xl p-4 flex flex-col justify-between aspect-[4/3] group transition-all duration-300 snap-start shadow-xl relative overflow-hidden"
                   >
-                    {/* 上部タグ（FOOTWEAR, STREETWEARなど） */}
                     <div className="flex justify-between items-center z-10">
                       <span className="text-[7px] font-black text-gray-600 group-hover:text-orange-500/80 uppercase tracking-[0.2em] transition-colors">
                         {brand.tag || "ARCHIVE"}
@@ -259,7 +365,6 @@ function ArtistContent() {
                       </span>
                     </div>
 
-                    {/* 中央ロゴ画像 または タイポグラフィ */}
                     <div className="my-auto flex items-center justify-center h-14 px-2 z-10">
                       {brand.logo ? (
                         <img 
@@ -274,14 +379,12 @@ function ArtistContent() {
                       )}
                     </div>
 
-                    {/* 下部ブランド名 */}
                     <div className="border-t border-gray-800/60 pt-2 flex justify-between items-center z-10">
                       <span className="text-[9px] font-black text-gray-400 group-hover:text-white uppercase tracking-widest truncate">
                         {brand.name}
                       </span>
                     </div>
 
-                    {/* 背景のうっすらとした装飾 */}
                     <div className="absolute -bottom-3 -right-2 text-4xl font-black italic text-white/[0.02] group-hover:text-orange-500/[0.05] pointer-events-none select-none uppercase tracking-tighter transition-colors">
                       {brand.name}
                     </div>
@@ -292,7 +395,6 @@ function ArtistContent() {
           </section>
         )}
 
-        {/* Discography（横スクロール仕様） */}
         <section className="px-1 md:px-0 pb-12">
           <div className="flex justify-between items-end mb-6 pb-4 border-b border-gray-900">
             <h2 className="text-[10px] font-black text-gray-500 uppercase tracking-[0.3em]">Discography</h2>
@@ -331,6 +433,36 @@ function ArtistContent() {
             })}
           </div>
         </section>
+
+        {/* ★追加：関連アーティスト（客演優先 → 同ジャンル補完で最大10人） */}
+        {relatedArtists.length > 0 && (
+          <section className="px-1 md:px-0 pb-20 pt-4">
+            <div className="flex justify-between items-end mb-6 pb-4 border-b border-gray-900">
+              <h2 className="text-[10px] font-black text-gray-500 uppercase tracking-[0.3em]">Related Artists</h2>
+              <span className="text-[8px] font-bold text-gray-700 uppercase italic tracking-widest">Dig Next</span>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-3">
+              {relatedArtists.map((rel) => (
+                <Link
+                  key={rel.id}
+                  href={`/artist?id=${rel.id}`}
+                  className="group bg-[#1a1a1a] border border-gray-800 hover:border-orange-500/60 rounded-2xl p-3.5 flex flex-col justify-between min-h-[76px] transition-all active:scale-95 shadow-lg"
+                >
+                  <div className="flex justify-between items-center mb-2">
+                    <span className={`text-[7px] font-black uppercase tracking-[0.15em] ${rel.isFeat ? 'text-orange-500' : 'text-gray-600'}`}>
+                      {rel.reason}
+                    </span>
+                    <span className="text-[9px] text-gray-700 group-hover:text-orange-500 transition-colors">↗</span>
+                  </div>
+                  <span className="font-black text-[11px] md:text-xs uppercase italic text-white group-hover:text-orange-500 truncate transition-colors">
+                    {rel.name}
+                  </span>
+                </Link>
+              ))}
+            </div>
+          </section>
+        )}
       </div>
     </main>
   );
